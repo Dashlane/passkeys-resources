@@ -28,12 +28,43 @@ axiosInstance.interceptors.response.use(
 );
 
 const axiosIconsOptions = {
-    timeout: 500, maxRedirects: 5, validateStatus: (status) => {
+    timeout: 2000, maxRedirects: 5, validateStatus: (status) => {
         return status >= 200 && status < 300 || status == 403;
     }
 };
 
+const GOOGLE_FAVICON_SIZE = 128;
+
+// Try Google's favicon service first. It answers 200 with the icon, or 404 with a generic globe when it has none.
+async function saveGoogleFavicon(domain, debug = false) {
+    const host = domain.replace(/^https?:\/\//, '').split('/')[0];
+    const url = `https://www.google.com/s2/favicons?domain=${encodeURIComponent(host)}&sz=${GOOGLE_FAVICON_SIZE}`;
+    try {
+        const response = await axios.get(url, {
+            responseType: 'arraybuffer',
+            timeout: 5000,
+            maxRedirects: 5,
+            validateStatus: (status) => status === 200,
+        });
+        if (!String(response.headers['content-type'] ?? '').startsWith('image/') || response.data.length === 0) {
+            return '';
+        }
+        await fs.mkdir('public/icons').catch(() => { });
+        const iconPath = `icons/${domain}.png`;
+        await fs.writeFile(`public/${iconPath}`, response.data);
+        if (debug) console.log(`Google favicon saved to ${iconPath}`);
+        return iconPath;
+    } catch (error) {
+        if (debug) {
+            console.error(`No Google favicon for ${domain}:`, error.message);
+        }
+        return '';
+    }
+}
+
 async function fetchDomainInfo(domain, debug = false) {
+    const googleIconPath = await saveGoogleFavicon(domain, debug);
+
     try {
         const protocol = 'https://';
         const url = new URL(domain.startsWith('http') ? domain : protocol + domain);
@@ -65,22 +96,25 @@ async function fetchDomainInfo(domain, debug = false) {
             ?? document.querySelector('meta[property="og:description"]');
         const description = descriptionElement ? descriptionElement.getAttribute('content') : '';
 
-        const icons = await getIcons(document, response.config.url, debug);
+        let iconPath = googleIconPath;
+        // fall back to the icons declared by the page itself
+        if (iconPath === '') {
+            const icons = await getIcons(document, response.config.url, debug);
 
-        const bestQualityIcon = await findBestAccessibleIcon(icons, debug);
+            const bestQualityIcon = await findBestAccessibleIcon(icons, debug);
 
-        let iconPath = '';
-        // save the icon locally
-        if (bestQualityIcon !== null && bestQualityIcon !== '') {
-            console.log("Fetching icon from:", bestQualityIcon);
-            const response = await axiosInstance.get(bestQualityIcon, { responseType: 'arraybuffer' });
-            const fileExtension = bestQualityIcon.split('.').pop();
-            // if icon folder does not exist, create it
-            await fs.mkdir('public/icons').catch(() => { });
+            // save the icon locally
+            if (bestQualityIcon !== null && bestQualityIcon !== '') {
+                console.log("Fetching icon from:", bestQualityIcon);
+                const response = await axiosInstance.get(bestQualityIcon, { responseType: 'arraybuffer' });
+                const fileExtension = bestQualityIcon.split('.').pop();
+                // if icon folder does not exist, create it
+                await fs.mkdir('public/icons').catch(() => { });
 
-            iconPath = `icons/${domain}.${fileExtension}`;
-            await fs.writeFile(`public/${iconPath}`, response.data);
-            if (debug) console.log(`Icon saved to ${iconPath}`);
+                iconPath = `icons/${domain}.${fileExtension}`;
+                await fs.writeFile(`public/${iconPath}`, response.data);
+                if (debug) console.log(`Icon saved to ${iconPath}`);
+            }
         }
 
         const wellKnownEndpoints = await getWellKnownEndpoints(url.hostname, debug);
@@ -101,7 +135,7 @@ async function fetchDomainInfo(domain, debug = false) {
             domain,
             name: '',
             description: '',
-            icon: '',
+            icon: googleIconPath,
             endpoints: { enroll: '', manage: '' },
         };
     }
@@ -217,25 +251,35 @@ async function getIconSize(iconUrl, debug = false) {
     }
 }
 
+const CONCURRENCY = 8;
+
 async function processDomains(inputFile, outputFile, debug = false) {
     const data = await fs.readFile(inputFile, 'utf8');
     const domains = JSON.parse(data);
 
-    const results = [];
+    // Results are stored by index so the output order matches the input order
+    const results = new Array(domains.length);
+    let nextIndex = 0;
 
-    for (const domain of domains) {
-        try {
-            const result = await fetchDomainInfo(domain, debug);
-            console.log(domain, result);
-            if (result) {
-                results.push(result);
+    async function worker() {
+        while (nextIndex < domains.length) {
+            const index = nextIndex++;
+            const domain = domains[index];
+            try {
+                const result = await fetchDomainInfo(domain, debug);
+                console.log(domain, result);
+                if (result) {
+                    results[index] = result;
+                }
+            } catch (error) {
+                console.error(`Error fetching domain ${domain}:`, error);
             }
-        } catch (error) {
-            console.error(`Error fetching domain ${domain}:`, error);
         }
     }
 
-    const jsonOutput = JSON.stringify(results, null, 2);
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, domains.length) }, worker));
+
+    const jsonOutput = JSON.stringify(results.filter(Boolean), null, 2);
     await fs.writeFile(outputFile, jsonOutput);
     console.log(`Output written to ${outputFile}`);
 }
